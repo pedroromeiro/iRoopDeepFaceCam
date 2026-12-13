@@ -10,3 +10,15 @@ models/inswapper_128_fp16.onnx
 
 # Ignore the venv directory (virtual environment)
 venv/
+
+# Voice/API secrets and recordings
+fish_api_key.txt
+gemini_api_key.txt
+voice_live.log
+voice_last_chunk.wav
+voice_test.log
+voice_test.err
+diag_cable.wav
+
+# Large local models
+models/face_parser.onnx

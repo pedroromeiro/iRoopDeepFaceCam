@@ -1,5 +1,5 @@
 echo Creating a virtual environment...
-python -m venv venv
+if not exist venv python -m venv venv
 call venv\Scripts\activate.bat
 
 echo Setup complete. You can now run the application.

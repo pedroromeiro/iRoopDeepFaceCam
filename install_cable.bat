@@ -1,0 +1,3 @@
+@echo off
+echo Abrindo instalador VB-Cable...
+start "" "C:\Program Files (x86)\VB\Voicemeeter\VBCABLE_Setup_x64.exe"

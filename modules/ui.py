@@ -176,7 +176,380 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
                                     command=lambda: setattr(modules.globals, 'show_mouth_mask_box', show_mouth_mask_var.get()))
     show_mouth_mask_switch.place(relx=0.03, rely=y_start + 9.9*y_increment, relwidth=0.8)
 
-   # Create a shared BooleanVar in modules.globals
+    # --- DEEP VOICE: switch para ativar o clone de voz junto com a facecam ---
+    from modules import voice_bridge
+
+    def toggle_deep_voice():
+        if deep_voice_var.get():
+            modules.globals.voice_clone_enabled = True
+            voice_bridge.enable_deep_voice()
+        else:
+            modules.globals.voice_clone_enabled = False
+            print('[deep-voice] desligado (Ctrl+C na janela encerra por completo)')
+        # sincroniza o switch da janela LIVE, se ela existir
+        if hasattr(modules.globals, 'deep_voice_switch_preview'):
+            sw = modules.globals.deep_voice_switch_preview
+            sw.select() if deep_voice_var.get() else sw.deselect()
+
+    deep_voice_name = (modules.globals.voice_reference_id or '')[:12] or 'padrão'
+    deep_voice_var = ctk.BooleanVar(value=modules.globals.voice_clone_enabled)
+    deep_voice_switch = ctk.CTkSwitch(root,
+                                      text='DEEP VOICE',
+                                      variable=deep_voice_var, cursor='hand2',
+                                      command=toggle_deep_voice)
+    deep_voice_switch.place(relx=0.03, rely=y_start + 10.5*y_increment, relwidth=0.24)
+
+    # --- Campo editável: ID da voz clonada (Fish Audio) ---
+    def apply_voice_id(event=None):
+        vid = voice_id_entry.get().strip()
+        if len(vid) < 8:
+            try:
+                status_label.configure(text='ID de voz inválido (muito curto)')
+            except Exception:
+                pass
+            return
+        voice_bridge.set_voice_reference(vid)
+        try:
+            status_label.configure(text=f'Voz atualizada: {vid[:10]}...')
+        except Exception:
+            pass
+
+    voice_id_entry = ctk.CTkEntry(root, font=('Arial', 10),
+                                  placeholder_text='ID da voz (Fish)')
+    voice_id_entry.place(relx=0.28, rely=y_start + 10.47*y_increment,
+                         relwidth=0.18, relheight=0.034)
+    try:
+        voice_id_entry.insert(0, voice_bridge.load_voice_id() or '')
+    except Exception:
+        pass
+    voice_id_entry.bind('<Return>', apply_voice_id)
+    voice_id_entry.bind('<FocusOut>', apply_voice_id)
+
+    def test_deep_voice():
+        """Botão TESTAR: toca uma frase de amostra com a voz escolhida."""
+        import threading
+        global status_label
+        try:
+            cur = (modules.globals.voice_reference_id or '')[:10]
+            status_label.configure(text=f'Testando voz {cur}... aguarde')
+        except Exception:
+            pass
+        def _say():
+            from voice_fish import fish_tts, get_api_key, play_bytes
+            import sounddevice as sd
+            try:
+                key = get_api_key(None)
+                data = fish_tts('Olá! Esta é a minha nova voz, em português do Brasil!',
+                                key, 's2.1-pro-free',
+                                modules.globals.voice_reference_id)
+                # sai no mesmo device configurado pro deep voice
+                out = modules.globals.voice_output_device
+                if out is None:
+                    out = sd.default.device[1]
+                play_bytes(data, out, 44100)
+                msg = 'Teste de voz concluído ✓'
+            except Exception as e:
+                msg = f'Erro no teste de voz: {e}'
+            print(f'[deep-voice] {msg}')
+            try:
+                status_label.configure(text=msg)
+            except Exception:
+                pass
+        threading.Thread(target=_say, daemon=True).start()
+
+    # --- Botão REPETIR: captura UMA frase sua e devolve na voz clonada ---
+    def repeat_my_phrase():
+        """Fale algo; o app escuta essa única frase e responde na voz clonada.
+
+        Funciona como um push-to-talk de mão única: sem o modo live ligado,
+        é a forma mais rápida de validar troca de voz/precisão.
+        """
+        import threading
+        global status_label
+
+        def _one_shot():
+            import numpy as np
+            import sounddevice as sd
+            from faster_whisper import WhisperModel
+            from voice_fish import (fish_tts_stream_pcm, play_pcm_stream,
+                                     get_api_key)
+            try:
+                mic = voice_bridge.get_input_device()
+                out = voice_bridge.get_output_device()
+                vid = modules.globals.voice_reference_id
+                key = get_api_key(None)
+
+                status_msg_1 = 'REPETINDO: fale agora! (uma frase só)'
+                try: status_label.configure(text=status_msg_1)
+                except Exception: pass
+                print('[repetir]', status_msg_1)
+
+                # grava até 8s ou silêncio de 0.9s (frontdoor VAD simples)
+                sr = 16000
+                chunks, triggered, silent_for, total = [], False, 0.0, 0.0
+                import queue as _q
+                audio_q = _q.Queue()
+
+                def cb(indata, frames, t, status):
+                    mono = indata[:, 0]
+                    audio_q.put((mono.copy(), float(np.sqrt(np.mean(mono**2)))))
+
+                import time as _time
+                with sd.InputStream(device=mic, channels=1, samplerate=sr,
+                                    blocksize=int(0.05*sr), callback=cb):
+                    t_end = _time.time() + 9
+                    while _time.time() < t_end and total < 7.5:
+                        try:
+                            mono, rms = audio_q.get(timeout=0.1)
+                        except _q.Empty:
+                            continue
+                        db = 20 * np.log10(rms + 1e-9)
+                        dt = len(mono) / sr
+                        total += dt
+                        if db >= -40:
+                            chunks.append(mono); triggered = True; silent_for = 0.0
+                        elif triggered:
+                            chunks.append(mono); silent_for += dt
+                            if silent_for > 0.9:
+                                break
+                if not chunks:
+                    msg = 'REPETIR: não ouvi nada. Tenta de novo?'
+                    print('[repetir]', msg); status_label.configure(text=msg); return
+                speech = np.concatenate(chunks)[:int(total*sr)]
+                # corta silêncio final
+                if silent_for > 0:
+                    speech = speech[:max(1, int(len(speech) - silent_for*sr))]
+
+                stt_t0 = _time.time()
+                whisper = WhisperModel('large-v3', device='cuda',
+                                       compute_type='int8_float16')
+                segs, info = whisper.transcribe(speech.astype(np.float32),
+                    language='pt', condition_on_previous_text=False,
+                    vad_filter=dict(min_silence_duration_ms=250, speech_pad_ms=120),
+                    beam_size=5, best_of=3, temperature=0.0,
+                    no_speech_threshold=0.6, word_timestamps=False)
+                text = " ".join(s.text.strip() for s in segs).strip()
+                if not text:
+                    msg = 'REPETIR: não entendi a frase.'
+                    print('[repetir]', msg); status_label.configure(text=msg); return
+                print(f'[repetir] Você disse ({_time.time()-stt_t0:.2f}s): {text}')
+                status_label.configure(text=f'Você disse: {text}')
+
+                pcm = fish_tts_stream_pcm(text, key, 's2.1-pro-free', vid,
+                                          sample_rate=44100, language='pt')
+                play_pcm_stream(pcm, out, 44100,
+                                monitor_device=getattr(modules.globals,
+                                                       'voice_monitor_device', None))
+                print('[repetir] ✔ respondido na voz clonada')
+                status_label.configure(text='✔ ' + text[:80])
+            except Exception as e:
+                print(f'[repetir] erro: {e}')
+                try: status_label.configure(text=f'REPETIR erro: {e}')
+                except Exception: pass
+        threading.Thread(target=_one_shot, daemon=True).start()
+
+    # (botão "Testar" fica dentro da janela de vozes — libera espaço na linha)
+
+    # --- Botão VOZ: lista suas vozes clonadas e troca ao vivo ---
+    def open_voice_picker():
+        from voice_fish import list_my_voices
+        win = ctk.CTkToplevel(root)
+        win.title('Vozes clonadas (Fish Audio)')
+        win.geometry('680x250')
+        win.attributes('-topmost', True)
+        info = ctk.CTkLabel(win, text='Carregando suas vozes...', font=('Arial', 12))
+        info.pack(pady=(12, 6))
+        try:
+            voices = list_my_voices()
+        except Exception as e:
+            info.configure(text=f'Erro ao buscar vozes: {e}')
+            return
+        if not voices:
+            info.configure(text='Nenhuma voz encontrada na sua conta.')
+            return
+        voices.sort(key=lambda t: (t[0] or '').lower())
+        labels = [f'{i+1:02d}. {t}' for i, (t, vid) in enumerate(voices)]
+        idmap = {lbl: vid for lbl, (t, vid) in zip(labels, voices)}
+        cur = modules.globals.voice_reference_id
+        var = ctk.StringVar(value=labels[0])
+        for lbl, vid in idmap.items():
+            if vid == cur:
+                var.set(lbl)
+                break
+        info.configure(text='Selecione a voz — aplica na hora, sem reiniciar:')
+
+        def choose(choice):
+            vid = idmap.get(choice)
+            if not vid:
+                return
+            voice_bridge.set_voice_reference(vid)
+            try:
+                voice_id_entry.delete(0, 'end')
+                voice_id_entry.insert(0, vid)
+                status_label.configure(text=f'Voz: {choice}')
+            except Exception:
+                pass
+            win.destroy()
+
+        opt = ctk.CTkOptionMenu(win, values=labels, variable=var,
+                                command=choose, width=640, font=('Arial', 11))
+        opt.pack(pady=6)
+
+        def test_current():
+            test_deep_voice()
+
+        btn_row = ctk.CTkFrame(win, fg_color='transparent')
+        btn_row.pack(pady=10)
+        ctk.CTkButton(btn_row, text='Testar voz', command=test_current,
+                      fg_color='#1f6feb', hover_color='#1857c7').pack(side='left', padx=8)
+        ctk.CTkButton(btn_row, text='Fechar', command=win.destroy).pack(side='left', padx=8)
+
+    voice_pick_button = ctk.CTkButton(root, text='Voz', cursor='hand2',
+                                      command=open_voice_picker, fg_color='#7a3b9e',
+                                      hover_color='#5f2d7d', font=('Arial', 9))
+    voice_pick_button.place(relx=0.44, rely=y_start + 10.47*y_increment,
+                            relwidth=0.075, relheight=0.034)
+
+    # Botão REPETIR: ouve uma frase sua e devolve na voz clonada (push-to-talk)
+    repeat_button = ctk.CTkButton(root, text='🔁', cursor='hand2',
+                                  command=repeat_my_phrase, fg_color='#c23a22',
+                                  hover_color='#9e2f1b', font=('Arial', 13),
+                                  width=28, height=24)
+    repeat_button.place(relx=0.520, rely=y_start + 10.51*y_increment,
+                        relwidth=0.035, relheight=0.030)
+
+    # --- Botão MIC: escolher microfone do deep voice ---
+    def open_mic_picker():
+        import sounddevice as sd
+        win = ctk.CTkToplevel(root)
+        win.title('Microfone do Deep Voice')
+        win.geometry('640x150')
+        win.attributes('-topmost', True)
+        try:
+            devs = sd.query_devices()
+        except Exception as e:
+            ctk.CTkLabel(win, text=f'Erro ao listar dispositivos: {e}').pack(pady=20)
+            return
+        seen, items = set(), []
+        for i, d in enumerate(devs):
+            nm = d['name']
+            if d['max_input_channels'] <= 0 or 'Mapeador' in nm or 'Driver' in nm:
+                continue
+            key = nm.split('(')[0].strip()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append((i, nm))
+        if not items:
+            ctk.CTkLabel(win, text='Nenhum microfone encontrado').pack(pady=20)
+            return
+        labels = [f'{nm}  [{i}]' for i, nm in items]
+        cur = voice_bridge.get_input_device()
+        current_label = next((l for (i, nm), l in zip(items, labels) if i == cur), labels[0])
+        var = ctk.StringVar(value=current_label)
+        ctk.CTkLabel(win, text='Escolha o microfone que o deep voice vai escutar:',
+                     font=('Arial', 13)).pack(pady=(14, 6))
+        def choose(choice):
+            try:
+                idx = int(choice.rsplit('[', 1)[1].rstrip(']'))
+            except Exception:
+                return
+            voice_bridge.set_input_device(idx)
+            try:
+                status_label.configure(text=f'Mic deep voice: {choice.rsplit("  [", 1)[0]}')
+            except Exception:
+                pass
+            win.destroy()
+        opt = ctk.CTkOptionMenu(win, values=labels, variable=var,
+                                command=choose, width=600, font=('Arial', 11))
+        opt.pack(pady=4)
+        ctk.CTkButton(win, text='Fechar', command=win.destroy).pack(pady=8)
+
+    mic_button = ctk.CTkButton(root, text='Mic', cursor='hand2',
+                               command=open_mic_picker, fg_color='#8a5a00',
+                               hover_color='#6e4700', font=('Arial', 9))
+    mic_button.place(relx=0.56, rely=y_start + 10.47*y_increment,
+                     relwidth=0.075, relheight=0.034)
+
+    # --- Botão OUT: escolher a saída de voz (fones, Voicemeeter/Discord...) ---
+    def open_out_picker():
+        import sounddevice as sd
+        win = ctk.CTkToplevel(root)
+        win.title('Saída do Deep Voice')
+        win.geometry('640x150')
+        win.attributes('-topmost', True)
+        try:
+            devs = sd.query_devices()
+        except Exception as e:
+            ctk.CTkLabel(win, text=f'Erro ao listar dispositivos: {e}').pack(pady=20)
+            return
+        seen, items = set(), []
+        for i, d in enumerate(devs):
+            nm = d['name']
+            if d['max_output_channels'] <= 0:
+                continue
+            # exclui entradas virtuais do Voicemeeter (são "Inputs", não saídas úteis)
+            if 'Voicemeeter' in nm and 'Input' not in nm:
+                continue
+            key = nm.split('(')[0].strip()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append((i, nm))
+        if not items:
+            ctk.CTkLabel(win, text='Nenhuma saída encontrada').pack(pady=20)
+            return
+        labels = [f'{nm}  [{i}]' for i, nm in items]
+        cur = voice_bridge.get_output_device()
+        current_label = next((l for (i, nm), l in zip(items, labels) if i == cur), labels[0])
+        var = ctk.StringVar(value=current_label)
+        ctk.CTkLabel(win, text='Para onde a voz clonada deve sair? '
+                               '(Voicemeeter Input = Discord/mic virtual)',
+                     font=('Arial', 13)).pack(pady=(14, 6))
+        def choose(choice):
+            try:
+                idx = int(choice.rsplit('[', 1)[1].rstrip(']'))
+            except Exception:
+                return
+            voice_bridge.set_output_device(idx)
+            try:
+                status_label.configure(text=f'Saída de voz: {choice.rsplit("  [", 1)[0]}')
+            except Exception:
+                pass
+            win.destroy()
+        opt = ctk.CTkOptionMenu(win, values=labels, variable=var,
+                                command=choose, width=600, font=('Arial', 11))
+        opt.pack(pady=4)
+        ctk.CTkButton(win, text='Fechar', command=win.destroy).pack(pady=8)
+
+    out_button = ctk.CTkButton(root, text='Out', cursor='hand2',
+                               command=open_out_picker, fg_color='#0b6e4f',
+                               hover_color='#095a40', font=('Arial', 9))
+    out_button.place(relx=0.64, rely=y_start + 10.47*y_increment,
+                     relwidth=0.075, relheight=0.034)
+
+    # --- TRADUÇÃO AO VIVO (pt-BR -> EN/ES) via Gemini ---
+    def set_translate_choice(choice):
+        target = {'Tradução: OFF': '', 'Tradução: EN': 'en',
+                  'Tradução: ES': 'es'}.get(choice, '')
+        voice_bridge.set_translation_target(target)
+        try:
+            status_label.configure(
+                text='Tradução ao vivo: ' + (('pt -> ' + target.upper()) if target else 'desligada'))
+        except Exception:
+            pass
+
+    current_target = getattr(modules.globals, 'voice_translate_to', '') or ''
+    translate_var = ctk.StringVar(value={'en': 'Tradução: EN', 'es': 'Tradução: ES'}.get(current_target, 'Tradução: OFF'))
+    translate_dropdown = ctk.CTkOptionMenu(
+        root, values=['Tradução: OFF', 'Tradução: EN', 'Tradução: ES'],
+        variable=translate_var, command=set_translate_choice,
+        fg_color='#5a2d82', button_color='#452063',
+        button_hover_color='#6b3a99', font=('Arial', 10))
+    translate_dropdown.place(relx=0.72, rely=y_start + 10.49*y_increment,
+                             relwidth=0.26, relheight=0.034)
+
+    # Create a shared BooleanVar in modules.globals
     if not hasattr(modules.globals, 'flipX_var'):
         modules.globals.flipX_var = ctk.BooleanVar(value=modules.globals.flip_x)
 
@@ -248,7 +621,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
 
     # Outline frame for mouth mask and dropdown
     outline_frame = ctk.CTkFrame(root, fg_color="transparent", border_width=1, border_color="grey")
-    outline_frame.place(relx=0.02, rely=y_start + 10.9*y_increment, relwidth=0.96, relheight=0.05)
+    outline_frame.place(relx=0.02, rely=y_start + 11.25*y_increment, relwidth=0.96, relheight=0.04)
 
    # Create a shared BooleanVar in modules.globals
     if not hasattr(modules.globals, 'mouth_mask_var'):
@@ -264,7 +637,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
     mouth_mask_switch = ctk.CTkSwitch(outline_frame, text='Mouth Mask | Feather, Padding, Top ->', 
                                       variable=modules.globals.mouth_mask_var, cursor='hand2',
                                       command=toggle_mouthmask)
-    mouth_mask_switch.place(relx=0.02, rely=0.5, relwidth=0.6, relheight=0.5, anchor="w")
+    mouth_mask_switch.place(relx=0.02, rely=0.5, relwidth=0.6, relheight=0.9, anchor="w")
 
     # Store the switch in modules.globals for access from create_preview
     modules.globals.mouth_mask_switch_preview = mouth_mask_switch
@@ -295,7 +668,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
 
     # Outline frame for face tracking
     outline_face_track_frame = ctk.CTkFrame(root, fg_color="transparent", border_width=1, border_color="grey")
-    outline_face_track_frame.place(relx=0.02, rely=y_start + 11.9*y_increment, relwidth=0.96, relheight=0.24)
+    outline_face_track_frame.place(relx=0.02, rely=y_start + 12.15*y_increment, relwidth=0.96, relheight=0.23)
     # outline_face_track_frame.place(relx=0.02, rely=y_start + 11.9*y_increment, relwidth=0.96, relheight=0.24)
      # Face Tracking switch
     face_tracking_value = ctk.BooleanVar(value=modules.globals.face_tracking)

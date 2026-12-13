@@ -92,3 +92,13 @@ use_ink_filter_white=False
 use_ink_filter_black=False
 use_black_lines=False
 
+# ---------------- Deep Voice (Fish Audio + Whisper) ----------------
+voice_clone_enabled = False     # liga/desliga o clone de voz em tempo real
+voice_reference_id = 'f3d8c9889e7d4a6db50b64e619ee6889'  # voz escolhida no fish.audio
+voice_input_device = 11          # microfone (fifine)
+voice_output_device = 20         # Voicemeeter Input: chega no Voicemeeter e sai pro Discord via B1
+                                  # use 15 para tocar direto nos fones EDIFIER
+voice_monitor_device = 15        # seus fones (Voicemeeter A1) pra você continuar ouvindo
+voice_language = 'pt'           # pt-BR
+voice_translate_to = ''         # '' = desligado | 'en' = inglês | 'es' = espanhol
+
