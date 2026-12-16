@@ -33,13 +33,20 @@ import numpy as np
 import requests
 import sounddevice as sd
 
+# Uma única sessão HTTP (keep-alive): economiza handshake TLS em TODA chamada
+# de STT (Gemini), TTS (Fish) e tradução — ~0.3-0.5s por etapa.
+_HTTP = requests.Session()
+_HTTP.headers.update({"User-Agent": "voice_fish/1.0"})
+
 FISH_API_URL = "https://api.fish.audio/v1/tts"
 SAMPLE_RATE = 16000          # STT input rate
 TTS_RATE = 44100             # playback rate for Fish Audio files
 SILENCE_DB = -35             # limiar de fala (menos sensível a ruído/fone vazando)
-SILENCE_HANG_S = 1.00        # pausa que fecha a frase (maior = não corta no meio)
-MAX_CHUNK_S = 8              # force-flush long utterances
+SILENCE_HANG_S = 0.65        # pausa que fecha a frase (era 1.00; 0.65 = +0.35s de agilidade)
+MAX_CHUNK_S = 5              # force-flush em fala longa (era 8; frase começa a ser dita antes)
 MIN_CHUNK_S = 0.40           # ignora estalos curtos (evita frases-fatia no meio)
+BARGE_DB = -30               # barge-in: fala do usuário por cima do clone (interrupção)
+BARGE_MS = 250               # fala contínua necessária p/ interromper o TTS
 DEFAULT_LANGUAGE = "pt"      # pt-BR: STT e mensagens em português
 API_KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "fish_api_key.txt")
@@ -162,7 +169,7 @@ def translate_text(text: str, target: str = "en", api_key: str = None,
     last_err = None
     for model in GEMINI_MODELS:
         try:
-            r = requests.post(
+            r = _HTTP.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 params={"key": api_key}, json=body, timeout=timeout)
             if r.status_code == 200:
@@ -189,11 +196,7 @@ def gemini_transcribe(wav_path: str, api_key: str = None,
         return ""
     try:
         audio = base64.b64encode(open(wav_path, "rb").read()).decode("ascii")
-        prompt = (
-            "Transcreva fielmente este áudio em português do Brasil. "
-            "Responda APENAS com a transcrição, sem comentários, sem aspas, "
-            "sem traduzir e sem resumir."
-        )
+        prompt = "Transcreva em português do Brasil. Só a transcrição, nada mais."
         body = {
             "contents": [{
                 "parts": [
@@ -203,7 +206,7 @@ def gemini_transcribe(wav_path: str, api_key: str = None,
             }],
             "generationConfig": {"temperature": 0, "maxOutputTokens": 200},
         }
-        r = requests.post(
+        r = _HTTP.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             params={"key": api_key}, json=body, timeout=20,
         )
@@ -225,6 +228,33 @@ def gemini_transcribe(wav_path: str, api_key: str = None,
 # --------------------------------------------------------------------------- #
 #  Fisher: call Fish Audio and return raw audio bytes (mp3/wav)
 # --------------------------------------------------------------------------- #
+FISH_ASR_URL = "https://api.fish.audio/v1/asr"
+
+
+def fish_transcribe(wav_path: str, api_key: str) -> str:
+    """Transcreve WAV com o ASR da própria Fish (mesma sessão/conexão do TTS).
+
+    ~1.0-1.4s aquecido vs ~2.0-4.4s do Gemini no mesmo áudio.
+    """
+    if not api_key or not os.path.exists(wav_path):
+        return ""
+    try:
+        with open(wav_path, "rb") as f:
+            r = _HTTP.post(
+                FISH_ASR_URL,
+                headers={"Authorization": f"Bearer {api_key}"},
+                files={"audio": ("chunk.wav", f, "audio/wav")},
+                timeout=30,
+            )
+        if r.status_code != 200:
+            print(f"[Fish ASR] HTTP {r.status_code}", file=sys.stderr)
+            return ""
+        return (r.json().get("text") or "").strip()
+    except Exception as e:
+        print(f"[Fish ASR] falhou: {e}", file=sys.stderr)
+        return ""
+
+
 def fish_tts(text: str, api_key: str, model: str = "s2.1-pro-free",
              reference_id: str = None, bitrate: str = "128k",
              language: str = None) -> bytes:
@@ -248,7 +278,7 @@ def fish_tts(text: str, api_key: str, model: str = "s2.1-pro-free",
         payload["language"] = language
     if reference_id:
         payload["reference_id"] = reference_id
-    r = requests.post(FISH_API_URL, headers=headers, json=payload, timeout=(5, 60))
+    r = _HTTP.post(FISH_API_URL, headers=headers, json=payload, timeout=(5, 60))
     if r.status_code != 200:
         try:
             msg = r.json()
@@ -289,7 +319,7 @@ def fish_tts_stream_pcm(text: str, api_key: str, model: str = "s2.1-pro-free",
         payload["language"] = language
     if reference_id:
         payload["reference_id"] = reference_id
-    r = requests.post(FISH_API_URL, headers=headers, json=payload,
+    r = _HTTP.post(FISH_API_URL, headers=headers, json=payload,
                       stream=True, timeout=(5, 60))
     if r.status_code != 200:
         try:
@@ -343,12 +373,39 @@ def _stream_resampler(src_rate):
     return push, flush
 
 
+# Streams de saída persistentes: reabrir CABLE/fones custa ~0.1-0.3s por frase;
+# abrimos uma vez e mantemos quentes entre falas.
+_OUT_STREAMS = {}
+
+
+def _get_out_stream(dev, rate):
+    key = (dev, int(rate))
+    st = _OUT_STREAMS.get(key)
+    if st is None:
+        st = sd.RawOutputStream(samplerate=int(rate), channels=1,
+                                dtype='int16', device=dev)
+        st.start()
+        _OUT_STREAMS[key] = st
+    return st
+
+
+def _drop_out_stream(st, key=None):
+    try:
+        st.stop(); st.close()
+    except Exception:
+        pass
+    if key is not None:
+        _OUT_STREAMS.pop(key, None)
+
+
 def play_pcm_stream(chunk_iter, device, rate=44100, monitor_device=None,
-                    chunk_bytes=4096):
+                    chunk_bytes=4096, barge_ev=None):
     """Play int16 mono PCM stream through one or two output devices in realtime.
 
     Negocia automaticamente a taxa de amostragem de cada dispositivo
     (ex.: Voicemeeter roda a 48 kHz) e reamostra sem cortar o streaming.
+    Os streams ficam abertos entre falas (menos latência). Se ``barge_ev``
+    for acionado, o áudio restante é descartado na hora (interrupção).
     """
     def _dev_rate(dev):
         try:
@@ -359,33 +416,40 @@ def play_pcm_stream(chunk_iter, device, rate=44100, monitor_device=None,
     out_rate = _dev_rate(device)
     mon_rate = _dev_rate(monitor_device) if monitor_device is not None else None
 
-    out = sd.RawOutputStream(samplerate=out_rate, channels=1,
-                             dtype='int16', device=device)
-    out.start()
+    out_key = (device, out_rate)
+    mon_key = (monitor_device, mon_rate) if monitor_device is not None else None
+    out = _get_out_stream(device, out_rate)
     mon = None
     if monitor_device is not None and monitor_device != device:
         try:
-            mon = sd.RawOutputStream(samplerate=mon_rate, channels=1,
-                                     dtype='int16', device=monitor_device)
-            mon.start()
+            mon = _get_out_stream(monitor_device, mon_rate)
         except Exception:
             mon = None
 
     push_out, flush_out = _stream_resampler(rate)
     push_mon, flush_mon = _stream_resampler(rate)
 
-    def write(s, block):
+    def write(s, block, key=None):
         if block is None or len(block) == 0:
             return
         pcm = (np.clip(block, -1, 1) * 32767).astype(np.int16).tobytes()
         try:
             s.write(pcm)
         except Exception:
-            pass
+            if key is not None:
+                try:
+                    _drop_out_stream(s, key)
+                    _get_out_stream(*key).write(pcm)
+                except Exception:
+                    pass
 
+    barge = False
     remainder = b''
     try:
         for chunk in chunk_iter:
+            if barge_ev is not None and barge_ev.is_set():
+                barge = True
+                break
             data = remainder + chunk
             if len(data) % 2:                 # PCM int16 = 2 bytes/sample
                 remainder = data[-1:]
@@ -395,22 +459,26 @@ def play_pcm_stream(chunk_iter, device, rate=44100, monitor_device=None,
             if not data:
                 continue
             samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
-            write(out, push_out(samples, out_rate))
+            write(out, push_out(samples, out_rate), out_key)
             if mon is not None:
-                write(mon, push_mon(samples, mon_rate))
-        if remainder:
-            samples = np.frombuffer(remainder + b'\x00', dtype=np.int16).astype(np.float32) / 32768.0
-            write(out, push_out(samples, out_rate))
-        write(out, flush_out(out_rate))
-        if mon is not None:
-            write(mon, flush_mon(mon_rate))
+                write(mon, push_mon(samples, mon_rate), mon_key)
+        if not barge:
+            if remainder:
+                samples = np.frombuffer(remainder + b'\x00', dtype=np.int16).astype(np.float32) / 32768.0
+                write(out, push_out(samples, out_rate), out_key)
+            write(out, flush_out(out_rate), out_key)
+            if mon is not None:
+                write(mon, flush_mon(mon_rate), mon_key)
     finally:
-        for s in (out, mon):
-            if s is not None:
+        if barge:
+            # interrupção: descarta o que está no buffer dos devices AGORA
+            for s, key in ((out, out_key), (mon, mon_key)):
+                if s is None:
+                    continue
                 try:
-                    s.stop(); s.close()
+                    s.abort(); s.start()
                 except Exception:
-                    pass
+                    _drop_out_stream(s, key)
 
 
 def play_bytes(data: bytes, device, rate=TTS_RATE, monitor_device=None):
@@ -460,7 +528,7 @@ class VoiceLoop:
     def __init__(self, whisper, api_key, model="s2.1-pro-free",
                  reference_id=None, in_dev=None, out_dev=None,
                  tts_rate=TTS_RATE, echo_text=True, monitor_dev=None,
-                 translate_target=None, gemini_key=None, stt_engine="whisper"):
+                 translate_target=None, gemini_key=None, stt_engine="hybrid"):
         self.whisper = whisper
         self.stt_engine = stt_engine
         self.api_key = api_key
@@ -474,12 +542,15 @@ class VoiceLoop:
         self.stt_beam_size = 5           # ajustado pelo voice_bridge (GPU=5, CPU=2)
         self.translate_target = translate_target   # 'en'/'es'/None
         self.gemini_key = gemini_key
+        self.language = DEFAULT_LANGUAGE           # sobrescrito em run()
         self._stop = threading.Event()
         self.sentence_q = queue.Queue(maxsize=4)
         self._audio_q = queue.Queue(maxsize=16)   # chunks brutos -> thread STT
         self._last_spoken = ('', time.time())      # (texto, ts) p/ dedup/eco
         self._playing = False                      # true enquanto TTS toca
         self._playing_text = ''                    # frase em curso no TTS
+        self._barge_ev = threading.Event()         # interrupção por fala do usuário
+        self.barge_enabled = True
 
     def _dedup_check(self, text: str) -> bool:
         """Retorna True se o texto for eco/repetição imediata da última fala."""
@@ -511,12 +582,15 @@ class VoiceLoop:
         except Exception as e:
             _live_log(f"CHUNK falhou: {e}")
         text = ""
+        w_text = ""
+        segs = []
         stt_label = "Whisper"
-        if getattr(self, "stt_engine", "whisper") == "gemini" and getattr(self, "gemini_key", None):
-            text = gemini_transcribe(CHUNK_WAV, self.gemini_key)
-            stt_label = "Gemini"
-        if not text:
-            stt_label = "Whisper"
+        mode = getattr(self, "stt_engine", "hybrid")
+        gemini_key = getattr(self, "gemini_key", None)
+
+        # Whisper local primeiro (sem rede): no modo híbrido ele responde na
+        # hora quando está confiante; Gemini entra só nos casos duvidosos.
+        if mode in ("whisper", "hybrid") or (mode == "gemini" and not gemini_key):
             try:
                 segs, info = self.whisper.transcribe(
                     chunk.astype(np.float32), language=self.language,
@@ -532,9 +606,51 @@ class VoiceLoop:
                     word_timestamps=False,
                     log_prob_threshold=-0.9,
                 )
-                text = " ".join(s.text.strip() for s in segs).strip()
+                segs = list(segs)
+                w_text = " ".join(s.text.strip() for s in segs).strip()
             except Exception as e:
-                print(f"[STT] erro: {e}", file=sys.stderr); return
+                print(f"[STT] erro: {e}", file=sys.stderr)
+
+        # Confiança do Whisper: log-prob média alta e sem suspeita de silêncio.
+        conf_ok = False
+        if w_text and len(w_text) >= 2 and any(c.isalpha() for c in w_text):
+            try:
+                avg_lp = sum(s.avg_logprob for s in segs) / max(1, len(segs))
+                nsp = max(s.no_speech_prob for s in segs)
+                conf_ok = avg_lp >= -0.55 and nsp <= 0.5
+            except Exception:
+                conf_ok = False
+
+        if mode == "fish":
+            text = fish_transcribe(CHUNK_WAV, self.api_key)
+            stt_label = "Fish"
+            if not text and gemini_key:
+                text, stt_label = gemini_transcribe(CHUNK_WAV, gemini_key), "Gemini"
+            if not text:
+                text, stt_label = w_text, "Whisper"
+        elif mode == "gemini" and gemini_key:
+            text = gemini_transcribe(CHUNK_WAV, gemini_key)
+            stt_label = "Gemini"
+            if not text:
+                text, stt_label = w_text, "Whisper"   # fallback local
+        elif mode == "hybrid":
+            if conf_ok:
+                text = w_text
+            else:
+                # inseguro -> ASR da Fish (rápido, mesma conexão) -> Gemini
+                g = fish_transcribe(CHUNK_WAV, self.api_key)
+                if g:
+                    text, stt_label = g, "Fish"
+                    print("[STT] whisper inseguro -> Fish ASR assumiu")
+                else:
+                    g = gemini_transcribe(CHUNK_WAV, gemini_key) if gemini_key else ""
+                    if g:
+                        text, stt_label = g, "Gemini"
+                        print("[STT] whisper/Fish inseguros -> Gemini assumiu")
+                    else:
+                        text = w_text          # nada na rede; fica com o Whisper mesmo
+        else:
+            text = w_text
         if not text:
             return
         # strip ghost/short hallucinations common on silence
@@ -652,6 +768,7 @@ class VoiceLoop:
             self._playing_text = text
             _live_log(f"TTS: {text}")
             try:
+                self._barge_ev.clear()
                 pcm_iter = fish_tts_stream_pcm(
                     text, self.api_key, self.model, self.reference_id,
                     sample_rate=44100, language=tts_lang)
@@ -668,7 +785,11 @@ class VoiceLoop:
                             yield c
                     return gen()
                 play_pcm_stream(_timed(pcm_iter), self.out_dev, 44100,
-                                monitor_device=self.monitor_dev)
+                                monitor_device=self.monitor_dev,
+                                barge_ev=self._barge_ev)
+                if self._barge_ev.is_set():
+                    print('✋ fala interrompida (você falou por cima)')
+                    _live_log("BARGE: interrompido pelo usuário")
                 self._playing = False
                 continue
             except Exception as e:
@@ -745,6 +866,7 @@ class VoiceLoop:
         triggered = False
         silent_for = 0.0
         spoke_for = 0.0
+        barge_ms = 0.0                  # fala contínua acumulada p/ barge-in
 
         # ---- thread STT: consome chunks p/ NÃO bloquear o callback do mic ----
         def stt_worker():
@@ -766,11 +888,26 @@ class VoiceLoop:
         last_spoken = ['', 0.0]
 
         def cb(indata, frames, t, status):
-            nonlocal triggered, silent_for, spoke_for
+            nonlocal triggered, silent_for, spoke_for, barge_ms
             mono = indata[:, 0] if indata.ndim > 1 else indata
             rms = float(np.sqrt(np.mean(mono ** 2)))
             db = 20 * np.log10(rms + 1e-9)
             dt = frames / rate
+            # Barge-in: você falando por cima do clone interrompe o TTS na hora.
+            if getattr(self, 'barge_enabled', False) and self._playing \
+                    and not self._barge_ev.is_set():
+                if db >= BARGE_DB:
+                    barge_ms += dt * 1000.0
+                    if barge_ms >= BARGE_MS:
+                        barge_ms = 0.0
+                        self._barge_ev.set()
+                        ring.clear(); triggered = False
+                        silent_for = spoke_for = 0.0   # descarta áudio misturado
+                        return
+                else:
+                    barge_ms = max(0.0, barge_ms - dt * 1000.0)
+            elif not self._playing:
+                barge_ms = 0.0
             if db >= SILENCE_DB:                       # speech detected
                 if not triggered:
                     print("🎙 ...gravando frase")
@@ -798,7 +935,7 @@ class VoiceLoop:
         print(f"🎤 Microfone: dispositivo #{self.in_dev} "
               f"({rate} Hz, {channels} canal(is)) | "
               f"🔊 Saída de voz: dispositivo #{self.out_dev}")
-        print('Fale! Quando terminar, aguarde ~0.6s que sua frase é enviada à voz clonada.')
+        print('Fale! Frase fecha após ~0.65s de pausa; fale POR CIMA do clone para interromper.')
         print('(Ctrl+C para sair)\n')
         try:
             with sd.InputStream(device=self.in_dev, channels=channels,
@@ -838,6 +975,29 @@ def list_devices():
     print()
 
 
+def _trim_silence(x: np.ndarray, rate: int = 16000,
+                  thresh_db: float = -45, pad_ms: int = 120) -> np.ndarray:
+    """Corta silêncio do início/fim do chunk (menos upload, STT mais rápido)."""
+    try:
+        if len(x) < rate // 4:
+            return x
+        win = max(1, int(rate * 0.02))
+        n = len(x) // win
+        if n == 0:
+            return x
+        rms = np.sqrt(np.mean(x[:n * win].reshape(n, win) ** 2, axis=1))
+        db = 20 * np.log10(rms + 1e-9)
+        loud = np.where(db >= thresh_db)[0]
+        if len(loud) == 0:
+            return x
+        pad = int(rate * pad_ms / 1000)
+        a = max(0, int(loud[0]) * win - pad)
+        b = min(len(x), (int(loud[-1]) + 1) * win + pad)
+        return x[a:b]
+    except Exception:
+        return x
+
+
 def get_api_key(args_key):
     key = args_key or os.environ.get("FISH_API_KEY")
     # chave salva localmente (ficar digitando toda hora chato)
@@ -855,6 +1015,7 @@ def get_api_key(args_key):
 
 
 def main():
+    global SILENCE_HANG_S
     ap = argparse.ArgumentParser(description='Deep voice em tempo real (Fish Audio + Whisper)')
     ap.add_argument('--list-devices', action='store_true')
     ap.add_argument('--speak', metavar='TEXTO', help='fala o texto uma vez e sai')
@@ -870,11 +1031,17 @@ def main():
                    help='API key da Fish Audio (se não passar, pede e salva em fish_api_key.txt)')
     ap.add_argument('--whisper-model', default='small',
                    help='small/base/medium/large-v3 (small já fica ótimo em pt)')
-    ap.add_argument('--stt', choices=('gemini', 'whisper'), default='whisper',
-                    help='Motor de transcricao: gemini (Google) ou whisper (local)')
+    ap.add_argument('--stt', choices=('hybrid', 'fish', 'gemini', 'whisper'), default='hybrid',
+                    help='Transcricao: hybrid (whisper->fish ASR->gemini), fish, gemini ou whisper')
+    ap.add_argument('--hang', type=float, default=SILENCE_HANG_S,
+                    help='segundos de silencio que fecham a frase (padrao 0.65)')
+    ap.add_argument('--no-barge', action='store_true',
+                    help='desliga a interrupcao por fala (barge-in)')
     ap.add_argument('--pick-voice', action='store_true',
                     help='lista as vozes da conta Fish e permite escolher')
     args = ap.parse_args()
+
+    SILENCE_HANG_S = max(0.3, min(1.5, args.hang))
 
     if args.pick_voice:
         api_key = get_api_key(args.key)
@@ -917,6 +1084,7 @@ def main():
                    in_dev, out_dev,
                    gemini_key=get_gemini_key(),
                    stt_engine=args.stt)
+    vl.barge_enabled = not args.no_barge
     try:
         vl.run(language=args.lang)
     except Exception as e:
