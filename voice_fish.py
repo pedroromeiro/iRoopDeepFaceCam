@@ -1047,6 +1047,20 @@ def get_api_key(args_key):
     return key
 
 
+def _ensure_single_instance(port: int = 58701) -> None:
+    """Impede dois voice_fish ao mesmo tempo (áudio dobrado no CABLE)."""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", port))
+        s.listen(1)
+        # guarda a referência viva no módulo (morre junto com o processo)
+        globals()["_INSTANCE_LOCK_SOCKET"] = s
+    except OSError:
+        sys.exit("Já existe um voice_fish rodando — feche a janela da voz "
+                 "antes de iniciar outra (ou o áudio sai dobrado/cortado).")
+
+
 def main():
     global SILENCE_HANG_S
     ap = argparse.ArgumentParser(description='Deep voice em tempo real (Fish Audio + Whisper)')
@@ -1092,6 +1106,7 @@ def main():
         print('✓ reproduzido'); return
 
     # -------- live mode --------
+    _ensure_single_instance()
     print(f'Carregando faster-whisper "{args.whisper_model}" (CPU int8)...')
     from faster_whisper import WhisperModel
     whisper = WhisperModel(args.whisper_model, device='cpu', compute_type='int8')
