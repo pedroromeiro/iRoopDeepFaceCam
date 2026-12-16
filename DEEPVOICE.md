@@ -22,7 +22,7 @@ Use `--list-devices` para ver os índices do seu microfone e da saída CABLE Inp
 | Etapa | Antes | Agora |
 |---|---|---|
 | Pausa que fecha a frase (`SILENCE_HANG_S`) | 1,00s | 0,65s (`--hang` ajusta) |
-| STT | Gemini 2,0–4,4s | **Híbrido: Whisper local (0,3s) → Fish ASR (1,0–1,4s) → Gemini (âncora)** |
+| STT | Gemini 2,0–4,4s | **Fish ASR 1,0–1,4s → Gemini (âncora); Whisper só se a rede cair** |
 | TTS 1º áudio (Fish streaming) | 1,8–3,5s | 0,9–1,8s (sessão keep-alive) |
 | Abrir saída de áudio por frase | 0,1–0,3s | streams persistentes (zero) |
 

@@ -229,12 +229,16 @@ def gemini_transcribe(wav_path: str, api_key: str = None,
 #  Fisher: call Fish Audio and return raw audio bytes (mp3/wav)
 # --------------------------------------------------------------------------- #
 FISH_ASR_URL = "https://api.fish.audio/v1/asr"
+FISH_ASR_MODEL = "transcribe-2-pro"   # sem esse header cai no transcribe-1, que ignora o idioma
 
 
-def fish_transcribe(wav_path: str, api_key: str) -> str:
-    """Transcreve WAV com o ASR da própria Fish (mesma sessão/conexão do TTS).
+def fish_transcribe(wav_path: str, api_key: str, lang: str = "pt") -> str:
+    """Transcreve WAV com o ASR da Fish (mesma sessão/conexão do TTS).
 
-    ~1.0-1.4s aquecido vs ~2.0-4.4s do Gemini no mesmo áudio.
+    Usa `transcribe-2-pro` + dica de idioma (o modelo antigo detecta o idioma
+    sozinho e erra — chegou a responder em francês com fala pt-BR). Se a
+    resposta vier em outro idioma, devolvemos "" para o chamador cair no
+    Gemini. ~1.0-1.4s aquecido vs ~2.0-4.4s do Gemini.
     """
     if not api_key or not os.path.exists(wav_path):
         return ""
@@ -242,14 +246,24 @@ def fish_transcribe(wav_path: str, api_key: str) -> str:
         with open(wav_path, "rb") as f:
             r = _HTTP.post(
                 FISH_ASR_URL,
-                headers={"Authorization": f"Bearer {api_key}"},
+                headers={"Authorization": f"Bearer {api_key}",
+                         "model": FISH_ASR_MODEL},
                 files={"audio": ("chunk.wav", f, "audio/wav")},
+                data={"language": (lang or "pt").split("-")[0].lower(),
+                      "tag_audio_events": "false", "diarize": "false"},
                 timeout=30,
             )
         if r.status_code != 200:
             print(f"[Fish ASR] HTTP {r.status_code}", file=sys.stderr)
             return ""
-        return (r.json().get("text") or "").strip()
+        j = r.json()
+        text = (j.get("text") or "").strip()
+        code = (j.get("language_code") or "").lower()
+        # ASR detectou outro idioma? -> deixa o Gemini (preciso) assumir.
+        if text and code and code != (lang or "pt").split("-")[0].lower():
+            print(f"[Fish ASR] idioma detectado {code} != {lang}; descartando")
+            return ""
+        return text
     except Exception as e:
         print(f"[Fish ASR] falhou: {e}", file=sys.stderr)
         return ""
@@ -583,16 +597,17 @@ class VoiceLoop:
             _live_log(f"CHUNK falhou: {e}")
         text = ""
         w_text = ""
-        segs = []
         stt_label = "Whisper"
         mode = getattr(self, "stt_engine", "hybrid")
         gemini_key = getattr(self, "gemini_key", None)
 
-        # Whisper local primeiro (sem rede): no modo híbrido ele responde na
-        # hora quando está confiante; Gemini entra só nos casos duvidosos.
-        if mode in ("whisper", "hybrid") or (mode == "gemini" and not gemini_key):
+        def _run_whisper():
+            """Whisper local. Rápido (~0.3s) mas `small` alucina frases em
+            outros idiomas em áudio curto/ruído — usar só como último recurso."""
+            segs = []
+            w = ""
             try:
-                segs, info = self.whisper.transcribe(
+                s, info = self.whisper.transcribe(
                     chunk.astype(np.float32), language=self.language,
                     condition_on_previous_text=False,
                     vad_filter=dict(min_silence_duration_ms=250,
@@ -606,50 +621,57 @@ class VoiceLoop:
                     word_timestamps=False,
                     log_prob_threshold=-0.9,
                 )
-                segs = list(segs)
-                w_text = " ".join(s.text.strip() for s in segs).strip()
+                segs = list(s)
+                w = " ".join(x.text.strip() for x in segs).strip()
             except Exception as e:
                 print(f"[STT] erro: {e}", file=sys.stderr)
+            conf = False
+            if w and len(w) >= 2 and any(c.isalpha() for c in w):
+                try:
+                    avg_lp = sum(x.avg_logprob for x in segs) / max(1, len(segs))
+                    nsp = max(x.no_speech_prob for x in segs)
+                    conf = avg_lp >= -0.55 and nsp <= 0.5
+                except Exception:
+                    conf = False
+            return w, conf
 
-        # Confiança do Whisper: log-prob média alta e sem suspeita de silêncio.
-        conf_ok = False
-        if w_text and len(w_text) >= 2 and any(c.isalpha() for c in w_text):
-            try:
-                avg_lp = sum(s.avg_logprob for s in segs) / max(1, len(segs))
-                nsp = max(s.no_speech_prob for s in segs)
-                conf_ok = avg_lp >= -0.55 and nsp <= 0.5
-            except Exception:
-                conf_ok = False
+        if mode == "whisper" or (mode == "gemini" and not gemini_key):
+            w_text, _ = _run_whisper()
 
         if mode == "fish":
-            text = fish_transcribe(CHUNK_WAV, self.api_key)
+            text = fish_transcribe(CHUNK_WAV, self.api_key, self.language)
             stt_label = "Fish"
             if not text and gemini_key:
                 text, stt_label = gemini_transcribe(CHUNK_WAV, gemini_key), "Gemini"
             if not text:
+                if not w_text:
+                    w_text, _ = _run_whisper()
                 text, stt_label = w_text, "Whisper"
         elif mode == "gemini" and gemini_key:
             text = gemini_transcribe(CHUNK_WAV, gemini_key)
             stt_label = "Gemini"
             if not text:
+                if not w_text:
+                    w_text, _ = _run_whisper()
                 text, stt_label = w_text, "Whisper"   # fallback local
         elif mode == "hybrid":
-            if conf_ok:
-                text = w_text
+            # 1º Fish ASR (preciso, ~1s, mesma conexão do TTS)
+            # 2º Gemini (âncora de precisão)
+            # 3º Whisper local só se a rede inteira cair
+            g = fish_transcribe(CHUNK_WAV, self.api_key, self.language)
+            if g:
+                text, stt_label = g, "Fish"
             else:
-                # inseguro -> ASR da Fish (rápido, mesma conexão) -> Gemini
-                g = fish_transcribe(CHUNK_WAV, self.api_key)
+                g = gemini_transcribe(CHUNK_WAV, gemini_key) if gemini_key else ""
                 if g:
-                    text, stt_label = g, "Fish"
-                    print("[STT] whisper inseguro -> Fish ASR assumiu")
+                    text, stt_label = g, "Gemini"
                 else:
-                    g = gemini_transcribe(CHUNK_WAV, gemini_key) if gemini_key else ""
-                    if g:
-                        text, stt_label = g, "Gemini"
-                        print("[STT] whisper/Fish inseguros -> Gemini assumiu")
-                    else:
-                        text = w_text          # nada na rede; fica com o Whisper mesmo
+                    if not w_text:
+                        w_text, _ = _run_whisper()
+                    text = w_text          # offline: melhor que descartar
         else:
+            if not w_text:
+                w_text, _ = _run_whisper()
             text = w_text
         if not text:
             return
