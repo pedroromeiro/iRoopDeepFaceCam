@@ -269,6 +269,14 @@ def fish_transcribe(wav_path: str, api_key: str, lang: str = "pt") -> str:
         return ""
 
 
+def _natural_ending(t: str) -> str:
+    """Ponto final faz o TTS entonar como frase lida; sem ele, fala natural."""
+    t = (t or "").strip()
+    while t.endswith('.'):
+        t = t[:-1].rstrip()
+    return t
+
+
 def fish_tts(text: str, api_key: str, model: str = "s2.1-pro-free",
              reference_id: str = None, bitrate: str = "128k",
              language: str = None) -> bytes:
@@ -784,15 +792,18 @@ class VoiceLoop:
                 continue
             t0 = time.time()
             tts_lang = getattr(self, 'translate_target', None) or 'pt'
+            # texto p/ síntese sem ponto final (entonação de conversa, e o
+            # 1º áudio da Fish chega ~3x mais rápido)
+            tts_text = _natural_ending(text) or text
             _TTS_MARK = t0
             # marca que o TTS começou a falar (supressão de loop de eco)
             self._playing = True
             self._playing_text = text
-            _live_log(f"TTS: {text}")
+            _live_log(f"TTS: {tts_text}")
             try:
                 self._barge_ev.clear()
                 pcm_iter = fish_tts_stream_pcm(
-                    text, self.api_key, self.model, self.reference_id,
+                    tts_text, self.api_key, self.model, self.reference_id,
                     sample_rate=44100, language=tts_lang)
 
                 def _timed(iterable):
@@ -821,7 +832,7 @@ class VoiceLoop:
             data = None
             for attempt in range(3):
                 try:
-                    data = fish_tts(text, self.api_key, self.model,
+                    data = fish_tts(tts_text, self.api_key, self.model,
                                     self.reference_id, language=tts_lang)
                     break
                 except RuntimeError as e:
